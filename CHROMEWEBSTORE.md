@@ -105,3 +105,33 @@ English
 - [x] All permissions justified in plain English
 - [x] Single purpose declared clearly
 - [x] Pass all automated harness & lint checks (`./scripts/check.sh`)
+
+---
+
+## Automated CLI & CI/CD Publishing
+
+This repo includes a zero-dependency CLI script at `scripts/cws-publish.mjs` and an optional step in `.github/workflows/release.yml` to automatically upload `domour-chrome-extension.zip` and submit it for review on Chrome Web Store.
+
+### 1. Required Credentials (One-Time Setup)
+1. Enable **Chrome Web Store API** in Google Cloud Console and create an OAuth 2.0 Client (`Web application`, authorized redirect URI `http://localhost:8080`).
+2. Generate the OAuth authorization URL to obtain `CWS_REFRESH_TOKEN`:
+   ```bash
+   CWS_CLIENT_ID="<your-client-id>" node scripts/cws-publish.mjs --auth-url
+   ```
+3. Configure the 4 secrets in **GitHub Repository Settings → Secrets and variables → Actions** (or export them locally):
+   - `CWS_EXTENSION_ID`
+   - `CWS_CLIENT_ID`
+   - `CWS_CLIENT_SECRET`
+   - `CWS_REFRESH_TOKEN`
+
+### 2. Local CLI Usage
+```bash
+# Build & zip
+cd frontend && npm run build && cd dist && zip -r ../../domour-chrome-extension.zip . && cd ../..
+
+# Upload and submit for review
+node scripts/cws-publish.mjs --zip domour-chrome-extension.zip
+
+# Or upload draft only
+node scripts/cws-publish.mjs --zip domour-chrome-extension.zip --upload-only
+```
