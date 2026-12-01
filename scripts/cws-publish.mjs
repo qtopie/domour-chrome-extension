@@ -64,8 +64,10 @@ if (args.includes("--auth-url")) {
   process.exit(0);
 }
 
-const { CWS_EXTENSION_ID, CWS_CLIENT_ID, CWS_CLIENT_SECRET, CWS_REFRESH_TOKEN } = process.env;
-const missing = ["CWS_EXTENSION_ID", "CWS_CLIENT_ID", "CWS_CLIENT_SECRET", "CWS_REFRESH_TOKEN"].filter(
+const DEFAULT_EXTENSION_ID = "ndbhggifgbebojmidnoenkfpiiknkggc";
+const CWS_EXTENSION_ID = process.env.CWS_EXTENSION_ID || DEFAULT_EXTENSION_ID;
+const { CWS_CLIENT_ID, CWS_CLIENT_SECRET, CWS_REFRESH_TOKEN } = process.env;
+const missing = ["CWS_CLIENT_ID", "CWS_CLIENT_SECRET", "CWS_REFRESH_TOKEN"].filter(
   (k) => !process.env[k]
 );
 if (missing.length > 0) {

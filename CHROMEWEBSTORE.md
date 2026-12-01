@@ -1,6 +1,6 @@
 # Chrome Web Store Listing — Domour Copilot
 
-> Last Updated: 2026-09-19 | Version: 1.3.2
+> Last Updated: 2026-12-01 | Version: 1.3.3 | Extension ID: `ndbhggifgbebojmidnoenkfpiiknkggc`
 
 ## Version History
 
