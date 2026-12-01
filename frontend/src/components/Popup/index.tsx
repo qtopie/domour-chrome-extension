@@ -30,10 +30,21 @@ export default function PopupApp() {
   const [hdrKvs, setHdrKvs] = useState<HdrEdit[]>([]);
   const [hdrDirty, setHdrDirty] = useState<boolean>(false);
   const hdrDirtyRef = useRef(false);
+  const currentHostRef = useRef<string>("");
+  const windowIdRef = useRef<number | undefined>(undefined);
+  const tabIdRef = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     const hasChrome = typeof chrome !== "undefined" && chrome.storage && chrome.storage.local;
     if (!hasChrome) return;
+
+    // Pre-fetch windowId so chrome.sidePanel.open() can be invoked synchronously
+    // within the click handler's user gesture.
+    chrome.windows?.getCurrent?.((win: any) => {
+      if (typeof win?.id === "number") {
+        windowIdRef.current = win.id;
+      }
+    });
 
     // 1. Proxy state
     sendMessage<any>({ type: "GET_PROXY_STATE" }, (res) => {
@@ -52,13 +63,17 @@ export default function PopupApp() {
     );
 
     // 3. Site rules + current tab host
-    sendMessage<any>({ type: "GET_SITE_RULES" }, (res) => {
-      if (res && res.rules) setRule(resolveSiteRule(res.rules, currentHost || ""));
-    });
     chrome.tabs?.query({ active: true, currentWindow: true }, (tabs: any[]) => {
       const tab = tabs && tabs[0];
+      if (typeof tab?.id === "number") {
+        tabIdRef.current = tab.id;
+      }
+      if (typeof tab?.windowId === "number" && windowIdRef.current === undefined) {
+        windowIdRef.current = tab.windowId;
+      }
       if (tab && tab.url) {
         const host = hostFromUrl(tab.url);
+        currentHostRef.current = host;
         setCurrentHost(host);
         sendMessage<any>({ type: "GET_SITE_RULES" }, (res) => {
           if (res && res.rules) {
@@ -70,18 +85,22 @@ export default function PopupApp() {
     });
 
     // Live updates
-    chrome.runtime.onMessage.addListener((msg: any) => {
+    const onMessage = (msg: any) => {
+      const host = currentHostRef.current;
       if (msg.type === "PROXY_PROFILES_UPDATED") {
         setProfiles(msg.profiles || []);
         if (msg.activeProfileId) setActiveProfileId(msg.activeProfileId);
       } else if (msg.type === "SITE_RULES_UPDATED" && msg.rules) {
-        if (currentHost) setRule(resolveSiteRule(msg.rules, currentHost));
+        if (host) setRule(resolveSiteRule(msg.rules, host));
       } else if (msg.type === "REQUEST_HEADERS_UPDATED" && msg.config) {
-        const host = currentHost || "";
         if (host && !hdrDirtyRef.current) syncHeadersFromConfig(msg.config, host);
       }
-    });
-  }, [currentHost]);
+    };
+    chrome.runtime?.onMessage?.addListener(onMessage);
+    return () => {
+      chrome.runtime?.onMessage?.removeListener(onMessage);
+    };
+  }, []);
 
   const syncHeadersFromConfig = (config: any, host: string) => {
     const matched = matchPerHost(config, host);
@@ -156,11 +175,28 @@ export default function PopupApp() {
 
   const openSidePanel = () => {
     if (typeof chrome === "undefined" || !chrome.sidePanel) return;
-    chrome.windows?.getCurrent((win: any) => {
-      chrome.sidePanel.open({ windowId: win?.id }, () => {
-        if (chrome.runtime?.lastError) console.warn(chrome.runtime.lastError);
+    const openWithTarget = (opts: { windowId?: number; tabId?: number }) => {
+      chrome.sidePanel.open(opts, () => {
+        if (chrome.runtime?.lastError) {
+          console.warn(chrome.runtime.lastError);
+          return;
+        }
         window.close();
       });
+    };
+
+    if (typeof windowIdRef.current === "number") {
+      openWithTarget({ windowId: windowIdRef.current });
+      return;
+    }
+    if (typeof tabIdRef.current === "number") {
+      openWithTarget({ tabId: tabIdRef.current });
+      return;
+    }
+    chrome.windows?.getCurrent?.((win: any) => {
+      if (typeof win?.id === "number") {
+        openWithTarget({ windowId: win.id });
+      }
     });
   };
 
