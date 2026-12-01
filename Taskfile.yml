@@ -62,6 +62,24 @@ tasks:
       - task: package:extension
       - echo "✅ Release package built successfully in release/"
 
+  publish:cws:
+    desc: "Upload and submit extension ZIP to Chrome Web Store (Usage: task publish:cws [-- --upload-only])"
+    deps: [package:extension]
+    cmds:
+      - |
+        if [ -f "$HOME/.config/domour/cws.env" ]; then
+          set -a
+          . "$HOME/.config/domour/cws.env"
+          set +a
+        fi
+        node scripts/cws-publish.mjs --zip release/domour-copilot-extension-latest.zip {{.CLI_ARGS}}
+
+  release:publish:
+    desc: Run full checks, package release ZIP, and publish to Chrome Web Store
+    cmds:
+      - task: release
+      - task: publish:cws
+
   register:
     desc: "Register the Native Messaging Host configuration with Microsoft Edge (Usage: task register -- <EXTENSION_ID>)"
     cmds:
