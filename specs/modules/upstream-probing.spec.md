@@ -49,7 +49,7 @@ This module introduces concurrent active probing (health check) with latency mea
 ### SPEC-UP-005: Built-in Default Proxy Domain List
 - **Given** The user requests PAC generation or default proxy rules
 - **When** Evaluating default proxied domains
-- **Then** The PAC includes standard proxy domain patterns for Google ecosystem (`*.google.com`, `*.google`, `*.google.dev`, `*.google.com.hk`, `*.gstatic.com`, `*.googleapis.com`, `*.googleusercontent.com`, `*.youtube.com`, `*.youtu.be`, `*.ytimg.com`, `*.googlevideo.com`), developer services (`*.github.com`, `*.githubusercontent.com`, `*.golang.org`), and knowledge/productivity sites (`*.wikipedia.org`, `*.live.com`).
+- **Then** The PAC includes standard proxy domain patterns for Google ecosystem (`*.google.com`, `*.google`, `*.google.dev`, `*.google.com.hk`, `*.gstatic.com`, `*.googleapis.com`, `*.googleusercontent.com`, `*.withgoogle.com`, `*.gvt1.com`, `*.gvt2.com`, `*.ggpht.com`, `*.youtube.com`, `*.youtu.be`, `*.ytimg.com`, `*.googlevideo.com`, `*.1e100.net`, `*.gmail.com`), AI services (`*.ai.studio`, `*.deepmind.com`, `*.deepmind.google`, `*.openai.com`, `*.chatgpt.com`, `*.oaistatic.com`, `*.oaiusercontent.com`), developer services (`*.github.com`, `*.githubusercontent.com`, `*.golang.org`), and knowledge/productivity sites (`*.wikipedia.org`, `*.wikimedia.org`, `*.live.com`).
 
 ### SPEC-UP-006: CIDR and Slash Escaping in PAC Generation
 - **Given** `cfg.Rules` in vproxy config contains CIDR notations such as `127.0.0.0/8,DIRECT` or `192.168.0.0/16,DIRECT`

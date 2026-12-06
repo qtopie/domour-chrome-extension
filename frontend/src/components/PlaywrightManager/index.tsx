@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
 import { sendMessage } from "../../utils/sendMessage";
+import { getBridgeBaseUrl, getBridgePort } from "../../utils/bridgePort";
 import { useI18n } from "../../i18n/I18nProvider";
 import PrivacyManager from "../PrivacyManager";
 
@@ -40,7 +41,8 @@ export default function PlaywrightManager({ token, isExtension, onLogMessage }: 
   }, [isExtension]);
 
 
-  const MCP_ENDPOINT = "http://localhost:26888/mcp";
+  const bridgePort = getBridgePort();
+  const MCP_ENDPOINT = `${getBridgeBaseUrl("localhost")}/mcp`;
 
   const mcpConfigSnippet = JSON.stringify({
     mcpServers: {
@@ -105,7 +107,7 @@ export default function PlaywrightManager({ token, isExtension, onLogMessage }: 
             </>
           ) : (
             <p className="card-desc">
-              MCP server is ready on <code style={{ color: "var(--info)", fontFamily: "var(--font-mono)", fontSize: "0.75rem" }}>localhost:26888</code>. Connect your AI agent using the config snippet below.
+              MCP server is ready on <code style={{ color: "var(--info)", fontFamily: "var(--font-mono)", fontSize: "0.75rem" }}>localhost:{bridgePort}</code>. Connect your AI agent using the config snippet below.
             </p>
           )}
         </div>

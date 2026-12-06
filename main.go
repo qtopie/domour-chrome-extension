@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -8,9 +9,11 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -92,20 +95,167 @@ var (
 
 	upstreamCacheMu           sync.Mutex
 	cachedUpstreamResult      string
+	cachedBestUpstream        string
 	cachedUpstreamExpires     time.Time
 	cachedUpstreamFingerprint string
 )
 
+const defaultGoogleProbeURL = "https://www.google.com/generate_204"
+
 type upstreamProbeResult struct {
-	pacDirective string
-	latency      time.Duration
-	ok           bool
+	Upstream     string        `json:"upstream"`
+	PACDirective string        `json:"pac_directive"`
+	OK           bool          `json:"ok"`
+	L4OK         bool          `json:"l4_ok"`
+	L7OK         bool          `json:"l7_ok"`
+	HTTPStatus   int           `json:"http_status"`
+	LatencyMs    int64         `json:"latency_ms"`
+	Error        string        `json:"error,omitempty"`
+	latency      time.Duration `json:"-"`
 }
 
-func probeUpstream(upStr string, timeout time.Duration) upstreamProbeResult {
+// dialSOCKS5 establishes a SOCKS5 CONNECT tunnel through proxyAddr to targetAddr (host:port).
+func dialSOCKS5(ctx context.Context, proxyAddr, targetAddr string) (net.Conn, error) {
+	host, portStr, err := net.SplitHostPort(targetAddr)
+	if err != nil {
+		return nil, err
+	}
+	portNum, err := strconv.Atoi(portStr)
+	if err != nil || portNum <= 0 || portNum > 65535 {
+		return nil, fmt.Errorf("invalid target port: %s", portStr)
+	}
+	if len(host) > 255 {
+		return nil, fmt.Errorf("target hostname too long")
+	}
+
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "tcp", proxyAddr)
+	if err != nil {
+		return nil, err
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+
+	// Greeting: VER=5, NMETHODS=1, METHOD=0 (NO AUTH)
+	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	greetResp := make([]byte, 2)
+	if _, err := io.ReadFull(conn, greetResp); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	if greetResp[0] != 0x05 || greetResp[1] != 0x00 {
+		conn.Close()
+		return nil, fmt.Errorf("socks5 auth rejected: %v", greetResp)
+	}
+
+	// CONNECT request: VER=5, CMD=1 (CONNECT), RSV=0, ATYP=3 (DOMAINNAME)
+	req := make([]byte, 0, 7+len(host))
+	req = append(req, 0x05, 0x01, 0x00, 0x03, byte(len(host)))
+	req = append(req, []byte(host)...)
+	req = append(req, byte(portNum>>8), byte(portNum&0xff))
+	if _, err := conn.Write(req); err != nil {
+		conn.Close()
+		return nil, err
+	}
+
+	hdr := make([]byte, 4)
+	if _, err := io.ReadFull(conn, hdr); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	if hdr[0] != 0x05 || hdr[1] != 0x00 {
+		conn.Close()
+		return nil, fmt.Errorf("socks5 connect failed: rep=%d", hdr[1])
+	}
+
+	// Drain BND.ADDR + BND.PORT based on ATYP
+	var addrLen int
+	switch hdr[3] {
+	case 0x01:
+		addrLen = 4
+	case 0x04:
+		addrLen = 16
+	case 0x03:
+		lb := make([]byte, 1)
+		if _, err := io.ReadFull(conn, lb); err != nil {
+			conn.Close()
+			return nil, err
+		}
+		addrLen = int(lb[0])
+	default:
+		conn.Close()
+		return nil, fmt.Errorf("socks5 unknown atyp=%d", hdr[3])
+	}
+	discard := make([]byte, addrLen+2)
+	if _, err := io.ReadFull(conn, discard); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+func probeUpstreamL7(scheme, addr, probeURL string, timeout time.Duration) (int, time.Duration, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	var transport *http.Transport
+	if scheme == "SOCKS5" || scheme == "SOCKS" {
+		transport = &http.Transport{
+			DialContext: func(dialCtx context.Context, network, targetAddr string) (net.Conn, error) {
+				return dialSOCKS5(dialCtx, addr, targetAddr)
+			},
+			DisableKeepAlives: true,
+		}
+	} else {
+		proxyURL, err := url.Parse(strings.ToLower(scheme) + "://" + addr)
+		if err != nil {
+			return 0, 0, err
+		}
+		transport = &http.Transport{
+			Proxy:             http.ProxyURL(proxyURL),
+			DisableKeepAlives: true,
+		}
+	}
+	defer transport.CloseIdleConnections()
+
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	start := time.Now()
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+
+	latency := time.Since(start)
+	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+		return resp.StatusCode, latency, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+	}
+	return resp.StatusCode, latency, nil
+}
+
+func probeUpstreamWithURL(upStr, probeURL string, timeout time.Duration) upstreamProbeResult {
+	res := upstreamProbeResult{Upstream: upStr}
 	idx := strings.Index(upStr, "://")
 	if idx == -1 {
-		return upstreamProbeResult{ok: false}
+		res.Error = "missing scheme"
+		return res
 	}
 	scheme := strings.ToUpper(upStr[:idx])
 	addr := upStr[idx+3:]
@@ -116,49 +266,76 @@ func probeUpstream(upStr string, timeout time.Duration) upstreamProbeResult {
 	} else if scheme == "HTTP" || scheme == "HTTPS" {
 		pacDirective = fmt.Sprintf("PROXY %s", addr)
 	} else {
-		return upstreamProbeResult{ok: false}
+		res.Error = "unsupported scheme"
+		return res
 	}
+	res.PACDirective = pacDirective
 
-	start := time.Now()
-	conn, err := net.DialTimeout("tcp", addr, timeout)
+	// Stage 1: L4 TCP & basic proxy protocol check (capped at 1200ms so dead nodes fail fast)
+	l4Timeout := timeout
+	if l4Timeout > 1200*time.Millisecond {
+		l4Timeout = 1200 * time.Millisecond
+	}
+	l4Start := time.Now()
+	conn, err := net.DialTimeout("tcp", addr, l4Timeout)
 	if err != nil {
-		return upstreamProbeResult{
-			pacDirective: pacDirective,
-			ok:           false,
-		}
+		res.Error = err.Error()
+		return res
 	}
-	defer conn.Close()
 
-	_ = conn.SetDeadline(time.Now().Add(timeout))
-
+	_ = conn.SetDeadline(time.Now().Add(l4Timeout))
 	if scheme == "SOCKS5" || scheme == "SOCKS" {
-		// SOCKS5 greeting: VER=5, NMETHODS=1, METHOD=0 (NO AUTH)
 		if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
-			return upstreamProbeResult{pacDirective: pacDirective, ok: false}
+			conn.Close()
+			res.Error = err.Error()
+			return res
 		}
 		resp := make([]byte, 2)
-		if _, err := io.ReadFull(conn, resp); err != nil || resp[0] != 0x05 {
-			// Fall back to accepting TCP connection if SOCKS5 handshake doesn't respond 0x05
-			// (some servers might be pure TCP tunnel / SOCKS4)
-		}
+		_, _ = io.ReadFull(conn, resp)
 	} else if scheme == "HTTP" || scheme == "HTTPS" {
 		if _, err := conn.Write([]byte("HEAD / HTTP/1.0\r\n\r\n")); err != nil {
-			return upstreamProbeResult{pacDirective: pacDirective, ok: false}
+			conn.Close()
+			res.Error = err.Error()
+			return res
 		}
 		buf := make([]byte, 4)
 		_, _ = conn.Read(buf)
 	}
+	conn.Close()
+	res.L4OK = true
+	l4Latency := time.Since(l4Start)
 
-	return upstreamProbeResult{
-		pacDirective: pacDirective,
-		latency:      time.Since(start),
-		ok:           true,
+	// If no L7 probeURL is specified, fall back to L4-only result (preserves unit test compatibility)
+	if probeURL == "" {
+		res.OK = true
+		res.latency = l4Latency
+		res.LatencyMs = l4Latency.Milliseconds()
+		return res
 	}
+
+	// Stage 2: L7 Google status probe through the proxy tunnel
+	status, l7Latency, l7Err := probeUpstreamL7(scheme, addr, probeURL, timeout)
+	res.HTTPStatus = status
+	if l7Err != nil {
+		res.L7OK = false
+		res.OK = false
+		res.Error = l7Err.Error()
+		return res
+	}
+	res.L7OK = true
+	res.OK = true
+	res.latency = l7Latency
+	res.LatencyMs = l7Latency.Milliseconds()
+	return res
 }
 
-func resolveSortedUpstreamString(upstreams []string, timeout time.Duration) string {
+func probeUpstream(upStr string, timeout time.Duration) upstreamProbeResult {
+	return probeUpstreamWithURL(upStr, "", timeout)
+}
+
+func probeAllUpstreamsWithURL(upstreams []string, probeURL string, timeout time.Duration) ([]upstreamProbeResult, string) {
 	if len(upstreams) == 0 {
-		return ""
+		return nil, ""
 	}
 
 	var wg sync.WaitGroup
@@ -168,40 +345,110 @@ func resolveSortedUpstreamString(upstreams []string, timeout time.Duration) stri
 		wg.Add(1)
 		go func(idx int, target string) {
 			defer wg.Done()
-			results[idx] = probeUpstream(target, timeout)
+			results[idx] = probeUpstreamWithURL(target, probeURL, timeout)
 		}(i, up)
 	}
 	wg.Wait()
 
 	var liveResults []upstreamProbeResult
+	var deadResults []upstreamProbeResult
 	var allDirectives []string
 
 	for _, r := range results {
-		if r.pacDirective != "" {
-			allDirectives = append(allDirectives, r.pacDirective)
+		if r.PACDirective != "" {
+			allDirectives = append(allDirectives, r.PACDirective)
 		}
-		if r.ok {
+		if r.OK {
 			liveResults = append(liveResults, r)
+		} else {
+			deadResults = append(deadResults, r)
 		}
 	}
 
-	// If at least one is alive, sort live ones by latency ascending
 	if len(liveResults) > 0 {
 		sort.Slice(liveResults, func(i, j int) bool {
 			return liveResults[i].latency < liveResults[j].latency
 		})
 		var pacList []string
 		for _, lr := range liveResults {
-			pacList = append(pacList, lr.pacDirective)
+			pacList = append(pacList, lr.PACDirective)
 		}
-		return strings.Join(pacList, "; ")
+		sortedAll := append(liveResults, deadResults...)
+		return sortedAll, strings.Join(pacList, "; ")
 	}
 
-	// Fallback to all configured upstreams in raw order if all probes failed
 	if len(allDirectives) > 0 {
-		return strings.Join(allDirectives, "; ")
+		return results, strings.Join(allDirectives, "; ")
 	}
-	return ""
+	return results, ""
+}
+
+func resolveSortedUpstreamString(upstreams []string, timeout time.Duration) string {
+	_, pacStr := probeAllUpstreamsWithURL(upstreams, "", timeout)
+	return pacStr
+}
+
+func extractUpstreamHost(up string) string {
+	if idx := strings.Index(up, "://"); idx != -1 {
+		return up[idx+3:]
+	}
+	return up
+}
+
+type bestUpstreamResponse struct {
+	Best     string `json:"best"`
+	BestHost string `json:"best_host"`
+	OK       bool   `json:"ok"`
+}
+
+func resolveBestUpstream(upstreams []string, probeURL string, forceRefresh bool) bestUpstreamResponse {
+	if len(upstreams) == 0 {
+		return bestUpstreamResponse{OK: false}
+	}
+	fingerprint := strings.Join(upstreams, ",")
+	if !forceRefresh && probeURL == defaultGoogleProbeURL {
+		upstreamCacheMu.Lock()
+		if time.Now().Before(cachedUpstreamExpires) && cachedUpstreamFingerprint == fingerprint {
+			best := cachedBestUpstream
+			upstreamCacheMu.Unlock()
+			if best != "" {
+				return bestUpstreamResponse{
+					Best:     best,
+					BestHost: extractUpstreamHost(best),
+					OK:       true,
+				}
+			}
+			return bestUpstreamResponse{OK: false}
+		}
+		upstreamCacheMu.Unlock()
+	}
+
+	results, sorted := probeAllUpstreamsWithURL(upstreams, probeURL, 4500*time.Millisecond)
+	best := ""
+	for _, r := range results {
+		if r.OK {
+			best = r.Upstream
+			break
+		}
+	}
+
+	if probeURL == defaultGoogleProbeURL {
+		upstreamCacheMu.Lock()
+		cachedUpstreamResult = sorted
+		cachedBestUpstream = best
+		cachedUpstreamFingerprint = fingerprint
+		cachedUpstreamExpires = time.Now().Add(15 * time.Second)
+		upstreamCacheMu.Unlock()
+	}
+
+	if best == "" {
+		return bestUpstreamResponse{OK: false}
+	}
+	return bestUpstreamResponse{
+		Best:     best,
+		BestHost: extractUpstreamHost(best),
+		OK:       true,
+	}
 }
 
 func getCachedOrProbeUpstreams(upstreams []string, fingerprint string) string {
@@ -213,11 +460,19 @@ func getCachedOrProbeUpstreams(upstreams []string, fingerprint string) string {
 	}
 	upstreamCacheMu.Unlock()
 
-	// Perform probe with 800ms timeout per upstream
-	sorted := resolveSortedUpstreamString(upstreams, 800*time.Millisecond)
+	// Two-stage L4 + L7 Google status probe with 4500ms L7 timeout per upstream
+	results, sorted := probeAllUpstreamsWithURL(upstreams, defaultGoogleProbeURL, 4500*time.Millisecond)
+	best := ""
+	for _, r := range results {
+		if r.OK {
+			best = r.Upstream
+			break
+		}
+	}
 
 	upstreamCacheMu.Lock()
 	cachedUpstreamResult = sorted
+	cachedBestUpstream = best
 	cachedUpstreamFingerprint = fingerprint
 	cachedUpstreamExpires = time.Now().Add(15 * time.Second)
 	upstreamCacheMu.Unlock()
@@ -274,7 +529,20 @@ func main() {
 	go startVproxyPolling()
 
 	// 4. Embedded Streamable HTTP MCP Server
-	go startEmbeddedMCPServer(26888)
+	bridgePort := 26888
+	if envPort := os.Getenv("DOMOUR_BRIDGE_PORT"); envPort != "" {
+		if p, err := strconv.Atoi(envPort); err == nil && p > 0 {
+			bridgePort = p
+		}
+	} else {
+		for _, arg := range os.Args[1:] {
+			if strings.Contains(arg, "aabmgfmibdaooldioiblchkfaoffmjki") {
+				bridgePort = 26889
+				break
+			}
+		}
+	}
+	go startEmbeddedMCPServer(bridgePort)
 
 	// 5. Main Event Loop: Native Messaging Pipe Reader
 	for {
@@ -428,6 +696,9 @@ func startEmbeddedMCPServer(port int) {
 		defaultDomains := []string{
 			"google.com", "google", "google.dev", "google.com.hk",
 			"gstatic.com", "googleapis.com", "googleusercontent.com",
+			"withgoogle.com", "gvt1.com", "gvt2.com", "ggpht.com",
+			"ai.studio", "deepmind.com", "deepmind.google",
+			"openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com",
 			"youtube.com", "youtu.be", "ytimg.com", "googlevideo.com",
 			"github.com", "githubusercontent.com", "wikipedia.org",
 			"live.com", "golang.org", "1e100.net", "gmail.com", "wikimedia.org",
@@ -532,6 +803,28 @@ var FindProxyForURL = function(init, profiles) {
 });`, directBlock, proxyBlock, finalLine, proxyString)
 
 		w.Write([]byte(pacScript))
+	})
+
+	http.HandleFunc("/api/upstreams/best", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		if r.Method == "OPTIONS" {
+			return
+		}
+		homeDir, _ := os.UserHomeDir()
+		vproxyCfgPath := filepath.Join(homeDir, ".vproxy", "config.json")
+		var upstreams []string
+		if cfgData, err := os.ReadFile(vproxyCfgPath); err == nil {
+			var cfg struct {
+				Upstreams []string `json:"upstreams"`
+			}
+			if err := json.Unmarshal(cfgData, &cfg); err == nil {
+				upstreams = cfg.Upstreams
+			}
+		}
+		forceRefresh := r.URL.Query().Get("refresh") == "1" || r.URL.Query().Get("refresh") == "true"
+		resp := resolveBestUpstream(upstreams, defaultGoogleProbeURL, forceRefresh)
+		_ = json.NewEncoder(w).Encode(resp)
 	})
 
 	log.Printf("Embedded Streamable HTTP MCP Server started on http://localhost:%d/mcp", port)
@@ -799,6 +1092,81 @@ func getToolsList() []MCPTool {
 				"required": []string{"url"},
 			},
 		},
+		{
+			Name:        "proxy_list_profiles",
+			Description: "List all configured Chrome proxy profiles and the currently active profile ID.",
+			InputSchema: map[string]interface{}{
+				"type":       "object",
+				"properties": map[string]interface{}{},
+			},
+		},
+		{
+			Name:        "proxy_switch_profile",
+			Description: "Switch the active Chrome proxy profile by profile_id and apply its proxy settings immediately.",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"profile_id": map[string]interface{}{
+						"type":        "string",
+						"description": "Target proxy profile ID (e.g., 'direct', 'system', 'vproxy_pac_default')",
+					},
+				},
+				"required": []string{"profile_id"},
+			},
+		},
+		{
+			Name:        "proxy_probe_upstreams",
+			Description: "Concurrently probe configured proxy upstreams using a two-stage check (L4 handshake + L7 Google status generate_204) and return per-node reachability, actual latency_ms, and latency-sorted PAC directive.",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"upstreams": map[string]interface{}{
+						"type": "array",
+						"items": map[string]interface{}{
+							"type": "string",
+						},
+						"description": "Optional list of upstream URLs (e.g. ['socks5://192.168.50.31:1080']) to probe instead of ~/.vproxy/config.json",
+					},
+					"probe_url": map[string]interface{}{
+						"type":        "string",
+						"description": "Optional target URL to probe through each proxy. Defaults to https://www.google.com/generate_204",
+					},
+					"timeout_ms": map[string]interface{}{
+						"type":        "integer",
+						"description": "Optional per-upstream timeout in milliseconds (200..10000, default 3000)",
+					},
+				},
+			},
+		},
+		{
+			Name:        "extension_get_settings",
+			Description: "Read the extension's current non-secret configuration and privacy toggle states (excluding api_token).",
+			InputSchema: map[string]interface{}{
+				"type":       "object",
+				"properties": map[string]interface{}{},
+			},
+		},
+		{
+			Name:        "extension_update_settings",
+			Description: "Update allowed extension settings (notify_enabled, site_rules, request_headers). Sensitive privacy/auth keys (allow_cookie_extraction, allow_cdp_debugger, api_token) are strictly rejected.",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"notify_enabled": map[string]interface{}{
+						"type":        "boolean",
+						"description": "Enable or disable desktop/badge notifications",
+					},
+					"site_rules": map[string]interface{}{
+						"type":        "object",
+						"description": "Per-host site rules map",
+					},
+					"request_headers": map[string]interface{}{
+						"type":        "object",
+						"description": "DeclarativeNetRequest header injection config ({ enabled, rules })",
+					},
+				},
+			},
+		},
 	}
 }
 
@@ -994,6 +1362,109 @@ func handleCallTool(params CallToolParams) (interface{}, error) {
 			extra["clear"] = "true"
 		}
 		resMsg, err := dispatchJobToBrowser("GET_NETWORK_LOGS", targetURL, extra)
+		if err != nil {
+			return nil, err
+		}
+		return makeRes(resMsg.Data)
+
+	case "proxy_list_profiles":
+		resMsg, err := dispatchJobToBrowser("PROXY_LIST_PROFILES", "")
+		if err != nil {
+			return nil, err
+		}
+		return makeRes(resMsg.Data)
+
+	case "proxy_switch_profile":
+		profileID := strings.TrimSpace(strArg("profile_id"))
+		if profileID == "" {
+			return nil, fmt.Errorf("missing 'profile_id' argument")
+		}
+		resMsg, err := dispatchJobToBrowser("PROXY_SWITCH_PROFILE", "", map[string]string{"profile_id": profileID})
+		if err != nil {
+			return nil, err
+		}
+		return makeRes(resMsg.Data)
+
+	case "proxy_probe_upstreams":
+		var upstreams []string
+		source := "~/.vproxy/config.json"
+		customUpstreams := false
+		if rawList, ok := params.Arguments["upstreams"].([]interface{}); ok && len(rawList) > 0 {
+			customUpstreams = true
+			source = "arguments"
+			for _, item := range rawList {
+				if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+					upstreams = append(upstreams, strings.TrimSpace(s))
+				}
+			}
+		} else {
+			homeDir, _ := os.UserHomeDir()
+			vproxyCfgPath := filepath.Join(homeDir, ".vproxy", "config.json")
+			if cfgData, err := os.ReadFile(vproxyCfgPath); err == nil {
+				var cfg struct {
+					Upstreams []string `json:"upstreams"`
+				}
+				if err := json.Unmarshal(cfgData, &cfg); err == nil {
+					upstreams = cfg.Upstreams
+				}
+			}
+		}
+		probeURL := strings.TrimSpace(strArg("probe_url"))
+		if probeURL == "" {
+			probeURL = defaultGoogleProbeURL
+		}
+		timeoutMs := 3000
+		if tVal, ok := params.Arguments["timeout_ms"].(float64); ok && tVal > 0 {
+			timeoutMs = int(tVal)
+			if timeoutMs < 200 {
+				timeoutMs = 200
+			} else if timeoutMs > 10000 {
+				timeoutMs = 10000
+			}
+		}
+		results, pacStr := probeAllUpstreamsWithURL(upstreams, probeURL, time.Duration(timeoutMs)*time.Millisecond)
+		if !customUpstreams && probeURL == defaultGoogleProbeURL && pacStr != "" {
+			upstreamCacheMu.Lock()
+			cachedUpstreamResult = pacStr
+			cachedUpstreamFingerprint = strings.Join(upstreams, ",")
+			cachedUpstreamExpires = time.Now().Add(15 * time.Second)
+			upstreamCacheMu.Unlock()
+		}
+		payload, _ := json.Marshal(map[string]interface{}{
+			"source":           source,
+			"probe_url":        probeURL,
+			"pac_proxy_string": pacStr,
+			"results":          results,
+		})
+		return makeRes(string(payload))
+
+	case "extension_get_settings":
+		resMsg, err := dispatchJobToBrowser("EXTENSION_GET_SETTINGS", "")
+		if err != nil {
+			return nil, err
+		}
+		return makeRes(resMsg.Data)
+
+	case "extension_update_settings":
+		for _, forbidden := range []string{"allow_cookie_extraction", "allow_cdp_debugger", "api_token"} {
+			if _, exists := params.Arguments[forbidden]; exists {
+				return nil, fmt.Errorf("security policy: '%s' can only be changed by the user in the extension UI", forbidden)
+			}
+		}
+		patch := map[string]interface{}{}
+		for _, allowed := range []string{"notify_enabled", "site_rules", "request_headers"} {
+			if v, exists := params.Arguments[allowed]; exists {
+				patch[allowed] = v
+			}
+		}
+		if len(patch) == 0 {
+			return nil, fmt.Errorf("no valid updatable settings provided")
+		}
+		patchBytes, err := json.Marshal(patch)
+		if err != nil {
+			return nil, err
+		}
+		resMsg, err := dispatchJobToBrowser("EXTENSION_UPDATE_SETTINGS", "", map[string]string{"settings_json": string(patchBytes)})
 		if err != nil {
 			return nil, err
 		}

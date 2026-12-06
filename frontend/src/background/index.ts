@@ -1,7 +1,7 @@
 import { appendLog, notifyPanelStatus } from './logger';
 import type { BridgeDisconnectReason } from './logger';
 import { executeAutomationJob } from './automation';
-import { initProxyState, applyProxyConfig, DEFAULT_PROFILES, BRIDGE_PAC_URL } from './proxy';
+import { initProxyState, applyProxyConfig, DEFAULT_PROFILES, BRIDGE_PAC_URL, refreshActiveBridgePacIfChanged } from './proxy';
 import { DEFAULT_LAN_BYPASS } from '../types/proxy';
 import {
   createEmptySiteRules,
@@ -809,3 +809,6 @@ getRequestHeaders((config) => {
 
 initProxyState();
 setTimeout(connectToNative, 1000);
+setInterval(() => {
+  refreshActiveBridgePacIfChanged().catch(() => {});
+}, 60000);

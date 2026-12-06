@@ -1,7 +1,14 @@
 import { appendLog } from './logger';
 import { setSensitiveActionBadge } from './proxyIcon';
+import { applyProxyConfig, DEFAULT_PROFILES } from './proxy';
 import { resolveSiteRule, hostFromUrl } from '../types/siteRules';
 import type { SiteRules } from '../types/siteRules';
+import { buildDnrRuleSpecs, normalizeDnrRuleSpecs, type RequestHeadersConfig } from '../types/requestHeaders';
+import {
+  buildExtensionSettingsSnapshot,
+  resolveSwitchProfileTarget,
+  validateAndApplySettingsPatch,
+} from '../types/mcpSettings';
 
 const TAB_DRAG_RETRY_DELAYS = [150, 300, 600];
 
@@ -137,6 +144,97 @@ export function executeAutomationJob(
   dispatchAutomation();
 
   function dispatchAutomation(): void {
+  if (action === "PROXY_LIST_PROFILES") {
+    chrome.storage.local.get(["proxy_profiles", "active_proxy_id"], (res) => {
+      const profiles = Array.isArray(res.proxy_profiles) && res.proxy_profiles.length > 0
+        ? res.proxy_profiles
+        : DEFAULT_PROFILES;
+      const activeId = typeof res.active_proxy_id === "string" ? res.active_proxy_id : "vproxy_pac_default";
+      sendJobResponse(url, "success", JSON.stringify({
+        active_proxy_id: activeId,
+        profiles,
+      }));
+    });
+    return;
+  }
+
+  if (action === "PROXY_SWITCH_PROFILE") {
+    const profileId = String(job.profile_id || "");
+    chrome.storage.local.get(["proxy_profiles"], (res) => {
+      const profiles = Array.isArray(res.proxy_profiles) && res.proxy_profiles.length > 0
+        ? res.proxy_profiles
+        : DEFAULT_PROFILES;
+      try {
+        const target = resolveSwitchProfileTarget(profiles, profileId);
+        applyProxyConfig(target)
+          .then(() => {
+            chrome.storage.local.set({ active_proxy_id: target.id }, () => {
+              sendJobResponse(url, "success", JSON.stringify({
+                success: true,
+                active_proxy_id: target.id,
+                profile: { id: target.id, name: target.name, mode: target.mode },
+              }));
+            });
+          })
+          .catch((err) => {
+            sendJobResponse(url, "error", `Failed to apply proxy profile: ${err}`);
+          });
+      } catch (err: any) {
+        sendJobResponse(url, "error", err?.message || String(err));
+      }
+    });
+    return;
+  }
+
+  if (action === "EXTENSION_GET_SETTINGS") {
+    chrome.storage.local.get(
+      [
+        "active_proxy_id",
+        "allow_cookie_extraction",
+        "allow_cdp_debugger",
+        "notify_enabled",
+        "site_rules",
+        "request_headers",
+        "traffic_analysis",
+      ],
+      (res) => {
+        const snapshot = buildExtensionSettingsSnapshot(res || {});
+        sendJobResponse(url, "success", JSON.stringify(snapshot));
+      }
+    );
+    return;
+  }
+
+  if (action === "EXTENSION_UPDATE_SETTINGS") {
+    try {
+      const rawPatch = typeof job.settings_json === "string" ? JSON.parse(job.settings_json) : {};
+      const { storagePatch, updatedKeys } = validateAndApplySettingsPatch(rawPatch);
+      chrome.storage.local.set(storagePatch, () => {
+        if ("request_headers" in storagePatch && typeof chrome !== "undefined" && chrome.declarativeNetRequest) {
+          const specs = buildDnrRuleSpecs(storagePatch.request_headers as RequestHeadersConfig);
+          const rules = normalizeDnrRuleSpecs(specs);
+          chrome.declarativeNetRequest
+            .getDynamicRules()
+            .then((existing) =>
+              chrome.declarativeNetRequest.updateDynamicRules({
+                removeRuleIds: existing.map((r) => r.id),
+                addRules: rules,
+              })
+            )
+            .catch((e: any) => appendLog("error", `Failed to sync DNR rules from MCP: ${e.message}`));
+        }
+        appendLog("system", `MCP updated extension settings: ${updatedKeys.join(", ")}`);
+        sendJobResponse(url, "success", JSON.stringify({
+          success: true,
+          updated_keys: updatedKeys,
+        }));
+      });
+    } catch (err: any) {
+      sendJobResponse(url, "error", err?.message || String(err));
+    }
+    return;
+  }
+
   if (action === "RELOAD_EXTENSION") {
     sendJobResponse(url, "success", "Reloading extension");
     setTimeout(() => {

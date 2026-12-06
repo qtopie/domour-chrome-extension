@@ -1,6 +1,8 @@
 import { useState, useEffect } from "react";
 import type { ProxyProfile } from "../../types/proxy";
 import { DEFAULT_LAN_BYPASS } from "../../types/proxy";
+import { formatBestUpstreamBadge, type BestUpstreamStatus } from "../../types/upstreamBest";
+import { getBridgeBaseUrl } from "../../utils/bridgePort";
 import { sendMessage } from "../../utils/sendMessage";
 
 declare const chrome: any;
@@ -20,6 +22,23 @@ export default function ProxyManager({ isExtension, onLogMessage }: ProxyManager
   const [isModalOpen, setIsModalOpen] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string>("");
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
+  const [bestUpstream, setBestUpstream] = useState<BestUpstreamStatus | null>(null);
+
+  const fetchBestUpstream = (refresh = false) => {
+    if (!isExtension) return;
+    const base = getBridgeBaseUrl("127.0.0.1");
+    const url = refresh
+      ? `${base}/api/upstreams/best?refresh=1`
+      : `${base}/api/upstreams/best`;
+    fetch(url)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: BestUpstreamStatus | null) => {
+        if (data && typeof data.ok === "boolean") {
+          setBestUpstream(data);
+        }
+      })
+      .catch(() => {});
+  };
 
   // Load Proxy State from extension background or mock
   const fetchProxyState = () => {
@@ -62,6 +81,7 @@ export default function ProxyManager({ isExtension, onLogMessage }: ProxyManager
 
   useEffect(() => {
     fetchProxyState();
+    fetchBestUpstream(false);
 
     if (isExtension && typeof chrome !== "undefined" && chrome.runtime) {
       const listener = (message: any) => {
@@ -107,6 +127,7 @@ export default function ProxyManager({ isExtension, onLogMessage }: ProxyManager
         setToastMsg("✅ vproxy rules synced successfully!");
         setTimeout(() => setToastMsg(""), 3000);
         fetchProxyState();
+        fetchBestUpstream(true);
       });
     } else {
       setTimeout(() => {
@@ -349,6 +370,14 @@ export default function ProxyManager({ isExtension, onLogMessage }: ProxyManager
                       {profile.isVproxy && (
                         <span className="vproxy-tag" title="Auto synced from vproxy">
                           vproxy
+                        </span>
+                      )}
+                      {profile.isVproxy && profile.mode === "pac_script" && bestUpstream && (
+                        <span
+                          className={`best-upstream-tag ${bestUpstream.ok ? "ok" : "unavailable"}`}
+                          title={bestUpstream.best || "No healthy upstream"}
+                        >
+                          {formatBestUpstreamBadge(bestUpstream)}
                         </span>
                       )}
                     </div>

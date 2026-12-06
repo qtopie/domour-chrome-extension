@@ -1201,6 +1201,23 @@ body:has(.options-container) {
   border-radius: 4px;
 }
 
+.best-upstream-tag {
+  font-size: 0.6rem;
+  font-weight: 600;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  padding: 0.05rem 0.35rem;
+  border-radius: 4px;
+  border: 1px solid rgba(52, 211, 153, 0.4);
+  background: rgba(16, 185, 129, 0.15);
+  color: #6ee7b7;
+}
+
+.best-upstream-tag.unavailable {
+  border-color: rgba(248, 113, 113, 0.4);
+  background: rgba(239, 68, 68, 0.15);
+  color: #fca5a5;
+}
+
 /* Playwright Manager Styles */
 .playwright-manager-container {
   display: flex;

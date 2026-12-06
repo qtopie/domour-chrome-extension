@@ -1,11 +1,14 @@
 import type { ProxyProfile } from './types';
 import { appendLog } from './logger';
 import { DEFAULT_LAN_BYPASS } from '../types/proxy';
+import { hasPacContentChanged } from '../types/upstreamBest';
+import { getBridgeBaseUrl, getBridgePort } from '../utils/bridgePort';
 import { updateToolbarIconForProfile } from './proxyIcon';
 
 export { DEFAULT_LAN_BYPASS };
 
-export const BRIDGE_PAC_URL = "http://127.0.0.1:26888/proxy.pac";
+export const BRIDGE_PAC_URL = `${getBridgeBaseUrl("127.0.0.1")}/proxy.pac`;
+let lastAppliedPacText: string | null = null;
 
 // Chrome honors a proxy bypass list only for fixed_servers mode; in pac_script
 // mode the PAC script itself is fully authoritative and no bypassList is sent.
@@ -63,11 +66,13 @@ async function buildPacScriptConfig(profile: ProxyProfile): Promise<chrome.proxy
   const pacUrl = profile.pacUrl || BRIDGE_PAC_URL;
   try {
     const pacText = await fetchPacText(pacUrl);
+    lastAppliedPacText = pacText;
     return { data: wrapPacWithLocalBypass(pacText), mandatory: false };
   } catch (err) {
     appendLog("warning", `Failed to fetch PAC from ${pacUrl} (${err instanceof Error ? err.message : err}); falling back to bridge PAC ${BRIDGE_PAC_URL}`);
     try {
       const fallback = await fetchPacText(BRIDGE_PAC_URL);
+      lastAppliedPacText = fallback;
       return { data: wrapPacWithLocalBypass(fallback), mandatory: false };
     } catch {
       return { url: BRIDGE_PAC_URL, mandatory: false };
@@ -95,7 +100,7 @@ export const DEFAULT_PROFILES: ProxyProfile[] = [
     name: "vproxy Auto PAC (Default)",
     mode: "pac_script",
     pacType: "url",
-    pacUrl: "http://127.0.0.1:26888/proxy.pac",
+    pacUrl: BRIDGE_PAC_URL,
     color: "#00add8",
     isVproxy: true,
     updatedAt: Date.now()
@@ -168,6 +173,48 @@ export function applyProxyConfig(profile: ProxyProfile | null): Promise<void> {
   }
 
   return apply(config);
+}
+
+export async function refreshActiveBridgePacIfChanged(): Promise<boolean> {
+  if (!chrome.proxy || !chrome.proxy.settings) return false;
+  return new Promise((resolve) => {
+    chrome.storage.local.get(["proxy_profiles", "active_proxy_id"], async (res) => {
+      const profiles: ProxyProfile[] = (res.proxy_profiles as ProxyProfile[]) || DEFAULT_PROFILES;
+      const activeId = (res.active_proxy_id as string) || "direct";
+      const activeProfile = profiles.find((p) => p.id === activeId);
+      if (!activeProfile || activeProfile.mode !== "pac_script" || activeProfile.pacType === "script") {
+        resolve(false);
+        return;
+      }
+      const pacUrl = activeProfile.pacUrl || BRIDGE_PAC_URL;
+      const port = getBridgePort();
+      if (!pacUrl.startsWith(`http://127.0.0.1:${port}/`) && !pacUrl.startsWith(`http://localhost:${port}/`)) {
+        resolve(false);
+        return;
+      }
+      try {
+        const nextPacText = await fetchPacText(pacUrl);
+        if (!hasPacContentChanged(lastAppliedPacText, nextPacText)) {
+          resolve(false);
+          return;
+        }
+        lastAppliedPacText = nextPacText;
+        chrome.proxy.settings.set(
+          { value: { mode: "pac_script", pacScript: { data: wrapPacWithLocalBypass(nextPacText), mandatory: false } }, scope: "regular" },
+          () => {
+            if (chrome.runtime.lastError) {
+              resolve(false);
+            } else {
+              appendLog("system", `PAC updated with latest best upstream for ${activeProfile.name}`);
+              resolve(true);
+            }
+          }
+        );
+      } catch {
+        resolve(false);
+      }
+    });
+  });
 }
 
 export function initProxyState(): void {
