@@ -6,6 +6,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -384,5 +386,69 @@ func TestBestUpstreamEndpointAllDead(t *testing.T) {
 	res := resolveBestUpstream([]string{"socks5://192.0.2.1:1080"}, defaultGoogleProbeURL, true)
 	if res.OK || res.Best != "" || res.BestHost != "" {
 		t.Fatalf("expected ok=false and empty best when all dead, got: %+v", res)
+	}
+}
+
+func TestValidateUploadFilePathRejectsUnsafe(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// Relative path
+	if _, err := validateUploadFilePath("relative/file.txt"); err == nil {
+		t.Fatal("expected error for relative path")
+	}
+
+	// Directory instead of file
+	if _, err := validateUploadFilePath(tmpDir); err == nil {
+		t.Fatal("expected error for directory path")
+	}
+
+	// Non-existent file
+	if _, err := validateUploadFilePath(filepath.Join(tmpDir, "missing.txt")); err == nil {
+		t.Fatal("expected error for non-existent file")
+	}
+
+	// Sensitive directories and filenames
+	sshDir := filepath.Join(tmpDir, ".ssh")
+	if err := os.MkdirAll(sshDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	sshKey := filepath.Join(sshDir, "id_rsa")
+	if err := os.WriteFile(sshKey, []byte("secret"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := validateUploadFilePath(sshKey); err == nil {
+		t.Fatal("expected error for .ssh/id_rsa path")
+	}
+
+	envFile := filepath.Join(tmpDir, ".env")
+	if err := os.WriteFile(envFile, []byte("TOKEN=123"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := validateUploadFilePath(envFile); err == nil {
+		t.Fatal("expected error for .env file")
+	}
+
+	// Symlink pointing to sensitive file
+	linkPath := filepath.Join(tmpDir, "harmless.txt")
+	if err := os.Symlink(envFile, linkPath); err == nil {
+		if _, err := validateUploadFilePath(linkPath); err == nil {
+			t.Fatal("expected error for symlink targeting sensitive .env file")
+		}
+	}
+}
+
+func TestValidateUploadFilePathAllowsRegularFile(t *testing.T) {
+	tmpDir := t.TempDir()
+	goodFile := filepath.Join(tmpDir, "report.txt")
+	if err := os.WriteFile(goodFile, []byte("hello"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := validateUploadFilePath(goodFile)
+	if err != nil {
+		t.Fatalf("expected valid regular file to pass, got error: %v", err)
+	}
+	if got == "" {
+		t.Fatal("expected non-empty resolved path")
 	}
 }

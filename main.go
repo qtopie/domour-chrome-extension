@@ -1093,6 +1093,28 @@ func getToolsList() []MCPTool {
 			},
 		},
 		{
+			Name:        "browser_upload_file",
+			Description: "Set a local file on a <input type=\"file\"> element matching the CSS selector via Chrome DevTools Protocol (CDP).",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"url": map[string]interface{}{
+						"type":        "string",
+						"description": "Target Web URL",
+					},
+					"selector": map[string]interface{}{
+						"type":        "string",
+						"description": "CSS selector for the <input type=\"file\"> element",
+					},
+					"file_path": map[string]interface{}{
+						"type":        "string",
+						"description": "Absolute local path of the file to upload",
+					},
+				},
+				"required": []string{"url", "selector", "file_path"},
+			},
+		},
+		{
 			Name:        "proxy_list_profiles",
 			Description: "List all configured Chrome proxy profiles and the currently active profile ID.",
 			InputSchema: map[string]interface{}{
@@ -1168,6 +1190,62 @@ func getToolsList() []MCPTool {
 			},
 		},
 	}
+}
+
+// validateUploadFilePath ensures the target file exists, is a regular file,
+// is an absolute path, and does not point to sensitive credentials or system paths.
+func validateUploadFilePath(filePath string) (string, error) {
+	trimmed := strings.TrimSpace(filePath)
+	if trimmed == "" {
+		return "", fmt.Errorf("missing 'file_path' argument")
+	}
+	if !filepath.IsAbs(trimmed) {
+		return "", fmt.Errorf("file_path must be an absolute path: %s", trimmed)
+	}
+	cleaned := filepath.Clean(trimmed)
+	resolved, err := filepath.EvalSymlinks(cleaned)
+	if err != nil {
+		return "", fmt.Errorf("invalid or inaccessible file_path %q: %w", cleaned, err)
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return "", fmt.Errorf("cannot access file_path %q: %w", resolved, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("file_path must point to a regular file: %s", resolved)
+	}
+
+	slashPath := strings.ToLower(filepath.ToSlash(resolved))
+	blockedPrefixes := []string{"/etc/shadow", "/etc/passwd", "/etc/sudoers", "/proc/", "/sys/"}
+	for _, prefix := range blockedPrefixes {
+		if slashPath == prefix || strings.HasPrefix(slashPath, prefix) {
+			return "", fmt.Errorf("access denied for sensitive system path: %s", resolved)
+		}
+	}
+
+	blockedSegments := map[string]bool{
+		".ssh": true, ".gnupg": true, ".aws": true, ".kube": true, ".docker": true, ".azure": true,
+	}
+	for _, seg := range strings.Split(slashPath, "/") {
+		if blockedSegments[seg] {
+			return "", fmt.Errorf("access denied for sensitive directory %q in path: %s", seg, resolved)
+		}
+	}
+	if strings.Contains(slashPath, "/.config/gcloud/") || strings.HasSuffix(slashPath, "/.config/gcloud") {
+		return "", fmt.Errorf("access denied for sensitive gcloud config path: %s", resolved)
+	}
+
+	base := strings.ToLower(filepath.Base(resolved))
+	blockedNames := map[string]bool{
+		".env": true, ".env.local": true, ".env.production": true,
+		".netrc": true, ".npmrc": true, ".pypirc": true,
+		"id_rsa": true, "id_ed25519": true, "credentials": true, "secrets.json": true,
+	}
+	if blockedNames[base] || strings.HasPrefix(base, ".env.") {
+		return "", fmt.Errorf("access denied for sensitive file %q", base)
+	}
+
+	return resolved, nil
 }
 
 func handleCallTool(params CallToolParams) (interface{}, error) {
@@ -1362,6 +1440,26 @@ func handleCallTool(params CallToolParams) (interface{}, error) {
 			extra["clear"] = "true"
 		}
 		resMsg, err := dispatchJobToBrowser("GET_NETWORK_LOGS", targetURL, extra)
+		if err != nil {
+			return nil, err
+		}
+		return makeRes(resMsg.Data)
+
+	case "browser_upload_file":
+		targetURL := strArg("url")
+		selector := strArg("selector")
+		filePath := strArg("file_path")
+		if targetURL == "" || selector == "" || filePath == "" {
+			return nil, fmt.Errorf("missing 'url', 'selector', or 'file_path' argument")
+		}
+		safePath, err := validateUploadFilePath(filePath)
+		if err != nil {
+			return nil, err
+		}
+		resMsg, err := dispatchJobToBrowser("UPLOAD_FILE", targetURL, map[string]string{
+			"selector":  selector,
+			"file_path": safePath,
+		})
 		if err != nil {
 			return nil, err
 		}

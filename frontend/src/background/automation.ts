@@ -9,28 +9,27 @@ import {
   resolveSwitchProfileTarget,
   validateAndApplySettingsPatch,
 } from '../types/mcpSettings';
+import {
+  createCdpSessionTracker,
+  isInjectionAction,
+  isRestrictedAutomationUrl,
+  isValidFileInputNode,
+} from '../types/cdpUploadClick';
 
 const TAB_DRAG_RETRY_DELAYS = [150, 300, 600];
+
+const cdpSessionTracker = createCdpSessionTracker(
+  () => setSensitiveActionBadge(true, "CDP"),
+  () => setSensitiveActionBadge(false)
+);
 
 // Chrome-protected pages cannot be injected with chrome.scripting.executeScript:
 // <all_urls> does not match the chrome-extension:// / chrome:// / edge:// schemes,
 // so Chrome rejects injection with "Cannot access contents of url ... Extension
 // manifest must request permission to access this host." Detect these targets so
 // automation degrades gracefully instead of surfacing an unchecked runtime error.
-const RESTRICTED_URL_PREFIXES = [
-  "chrome-extension://",
-  "chrome://",
-  "chrome-untrusted://",
-  "edge://",
-  "about:",
-  "devtools://",
-  "view-source:",
-  "https://chrome.google.com/webstore",
-  "https://microsoftedge.microsoft.com/addons"
-];
-
 function isRestrictedUrl(targetUrl: string): boolean {
-  return RESTRICTED_URL_PREFIXES.some((prefix) => targetUrl.startsWith(prefix));
+  return isRestrictedAutomationUrl(targetUrl);
 }
 
 function createTabWithRetry(
@@ -121,13 +120,9 @@ export function executeAutomationJob(
 
   // Site-level permission guard: if the resolved rule for this host forbids
   // injection, refuse DOM automation (OPEN_AND_AUTOMATE, DOM actions,
-  // EVALUATE_JS, SNAPSHOT). Cookie extraction is separately gated by
+  // UPLOAD_FILE, EVALUATE_JS, SNAPSHOT). Cookie extraction is separately gated by
   // allow_cookie_extraction below (and by site_rules.cookies).
-  const injectionActions = new Set([
-    "OPEN_AND_AUTOMATE",
-    "CLICK", "TYPE", "FILL", "SELECT", "PRESS", "HOVER", "SNAPSHOT", "EVALUATE_JS"
-  ]);
-  if (injectionActions.has(action)) {
+  if (isInjectionAction(action)) {
     chrome.storage.local.get(["site_rules"], (res) => {
       const host = hostFromUrl(url || "");
       const rule = resolveSiteRule(res.site_rules as SiteRules, host);
@@ -674,19 +669,165 @@ export function executeAutomationJob(
     });
   };
 
+  const withCdpDebugger = (
+    fn: (target: chrome.debugger.Debuggee) => Promise<string>
+  ): void => {
+    if (isRestrictedUrl(url || "")) {
+      sendJobResponse(url, "error", "Blocked: Cannot attach CDP debugger to restricted browser URL.");
+      return;
+    }
+    chrome.storage.local.get(["allow_cdp_debugger"], (res) => {
+      if (res.allow_cdp_debugger === false) {
+        sendJobResponse(url, "error", "Blocked: User has disabled CDP debugger in extension privacy settings.");
+        return;
+      }
+      findOrCreateTab(url, (tabId, _isTemp) => {
+        if (!tabId) {
+          sendJobResponse(url, "error", "Failed to find or create tab");
+          return;
+        }
+        const target: chrome.debugger.Debuggee = { tabId };
+        let acquired = false;
+        const detach = () => {
+          if (acquired) {
+            acquired = false;
+            cdpSessionTracker.release();
+          }
+          chrome.debugger.detach(target, () => {
+            if (chrome.runtime.lastError) { /* ignore */ }
+          });
+        };
+        const doAttach = () => {
+          chrome.debugger.attach(target, "1.3", async () => {
+            if (chrome.runtime.lastError) {
+              sendJobResponse(url, "error", `Debugger attach failed: ${chrome.runtime.lastError.message}`);
+              return;
+            }
+            acquired = true;
+            cdpSessionTracker.acquire();
+            try {
+              const out = await fn(target);
+              detach();
+              sendJobResponse(url, "success", out);
+            } catch (e: any) {
+              detach();
+              sendJobResponse(url, "error", e?.message || String(e));
+            }
+          });
+        };
+        chrome.debugger.detach(target, () => {
+          if (chrome.runtime.lastError) { /* ignore if not attached */ }
+          doAttach();
+        });
+      });
+    });
+  };
+
   if (action === "CLICK_ELEMENT") {
     const selector = job.selector || "";
-    runDomScript((sel: string) => {
-      let el: HTMLElement | null = document.querySelector(sel);
-      if (!el) {
-        const all = Array.from(document.querySelectorAll('a, button, input, [role="button"]')) as HTMLElement[];
-        el = all.find(e => (e.innerText && e.innerText.includes(sel)) || ((e as HTMLInputElement).value && (e as HTMLInputElement).value.includes(sel))) || null;
+    chrome.storage.local.get(["allow_cdp_debugger"], (res) => {
+      if (res.allow_cdp_debugger === false) {
+        runDomScript((sel: string) => {
+          let el: HTMLElement | null = document.querySelector(sel);
+          if (!el) {
+            const all = Array.from(document.querySelectorAll('a, button, input, [role="button"]')) as HTMLElement[];
+            el = all.find(e => (e.innerText && e.innerText.includes(sel)) || ((e as HTMLInputElement).value && (e as HTMLInputElement).value.includes(sel))) || null;
+          }
+          if (!el) return `Element not found for selector/text: ${sel}`;
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          el.click();
+          return `Clicked element: ${sel}`;
+        }, [selector]);
+        return;
       }
-      if (!el) return `Element not found for selector/text: ${sel}`;
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      el.click();
-      return `Clicked element: ${sel}`;
-    }, [selector]);
+
+      withCdpDebugger(async (target) => {
+        await chrome.debugger.sendCommand(target, "DOM.enable", {}).catch(() => {});
+        const evalRes: any = await chrome.debugger.sendCommand(target, "Runtime.evaluate", {
+          expression: `(() => {
+            const sel = ${JSON.stringify(selector)};
+            let el = document.querySelector(sel);
+            if (!el) {
+              const all = Array.from(document.querySelectorAll('a, button, input, [role="button"]'));
+              el = all.find(e => (e.innerText && e.innerText.includes(sel)) || (e.value && e.value.includes(sel))) || null;
+            }
+            if (!el) return { found: false };
+            el.scrollIntoView({ behavior: 'instant', block: 'center' });
+            const r = el.getBoundingClientRect();
+            return { found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height };
+          })()`,
+          returnByValue: true,
+        });
+        const info = evalRes?.result?.value;
+        if (!info?.found) {
+          throw new Error(`Element not found for selector/text: ${selector}`);
+        }
+        if (info.w <= 0 || info.h <= 0) {
+          throw new Error(`Element has zero bounding box: ${selector}`);
+        }
+        await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
+          type: "mouseMoved",
+          x: info.x,
+          y: info.y,
+        });
+        await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
+          type: "mousePressed",
+          x: info.x,
+          y: info.y,
+          button: "left",
+          clickCount: 1,
+        });
+        await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
+          type: "mouseReleased",
+          x: info.x,
+          y: info.y,
+          button: "left",
+          clickCount: 1,
+        });
+        return `Clicked element via CDP (${Math.round(info.x)}, ${Math.round(info.y)}): ${selector}`;
+      });
+    });
+    return;
+  }
+
+  if (action === "UPLOAD_FILE") {
+    const selector = job.selector || "";
+    const filePath = job.file_path || "";
+    const fileBase = filePath.split(/[\\/]/).pop() || filePath;
+    if (!selector || !filePath) {
+      appendLog("warning", `UPLOAD_FILE rejected on ${url}: missing selector or file_path.`);
+      sendJobResponse(url, "error", "Missing selector or file_path");
+      return;
+    }
+    withCdpDebugger(async (target) => {
+      await chrome.debugger.sendCommand(target, "DOM.enable", {});
+      const doc: any = await chrome.debugger.sendCommand(target, "DOM.getDocument", { depth: -1 });
+      const rootId = doc?.root?.nodeId;
+      if (!rootId) {
+        throw new Error("Failed to get DOM root node");
+      }
+      const qRes: any = await chrome.debugger.sendCommand(target, "DOM.querySelector", {
+        nodeId: rootId,
+        selector,
+      });
+      if (!qRes?.nodeId) {
+        appendLog("error", `UPLOAD_FILE failed on ${url}: file input not found (${selector}).`);
+        throw new Error(`File input not found for selector: ${selector}`);
+      }
+      const descRes: any = await chrome.debugger.sendCommand(target, "DOM.describeNode", {
+        nodeId: qRes.nodeId,
+      });
+      if (!isValidFileInputNode(descRes?.node)) {
+        appendLog("warning", `UPLOAD_FILE blocked on ${url}: selector ${selector} is not <input type="file">.`);
+        throw new Error(`Target element is not an <input type="file">: ${selector}`);
+      }
+      await chrome.debugger.sendCommand(target, "DOM.setFileInputFiles", {
+        nodeId: qRes.nodeId,
+        files: [filePath],
+      });
+      appendLog("job", `UPLOAD_FILE attached "${fileBase}" to ${selector} on ${url}`);
+      return `Uploaded file via CDP: ${filePath}`;
+    });
     return;
   }
 
