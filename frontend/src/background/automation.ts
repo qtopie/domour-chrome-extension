@@ -725,6 +725,8 @@ export function executeAutomationJob(
 
   if (action === "CLICK_ELEMENT") {
     const selector = job.selector || "";
+    const xRatio = job.x_ratio ? Math.min(1, Math.max(0, Number(job.x_ratio))) : 0.5;
+    const yRatio = job.y_ratio ? Math.min(1, Math.max(0, Number(job.y_ratio))) : 0.5;
     chrome.storage.local.get(["allow_cdp_debugger"], (res) => {
       if (res.allow_cdp_debugger === false) {
         runDomScript((sel: string) => {
@@ -754,7 +756,7 @@ export function executeAutomationJob(
             if (!el) return { found: false };
             el.scrollIntoView({ behavior: 'instant', block: 'center' });
             const r = el.getBoundingClientRect();
-            return { found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height };
+            return { found: true, x: r.left + r.width * ${xRatio}, y: r.top + r.height * ${yRatio}, w: r.width, h: r.height };
           })()`,
           returnByValue: true,
         });

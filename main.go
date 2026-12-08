@@ -869,6 +869,14 @@ func getToolsList() []MCPTool {
 						"type":        "string",
 						"description": "CSS selector or element text to click",
 					},
+					"x_ratio": map[string]interface{}{
+						"type":        "number",
+						"description": "Optional horizontal click ratio within element bounding box (0.0 to 1.0, default 0.5)",
+					},
+					"y_ratio": map[string]interface{}{
+						"type":        "number",
+						"description": "Optional vertical click ratio within element bounding box (0.0 to 1.0, default 0.5)",
+					},
 				},
 				"required": []string{"url", "selector"},
 			},
@@ -1292,7 +1300,14 @@ func handleCallTool(params CallToolParams) (interface{}, error) {
 		if url == "" || selector == "" {
 			return nil, fmt.Errorf("missing 'url' or 'selector' argument")
 		}
-		resMsg, err := dispatchJobToBrowser("CLICK_ELEMENT", url, map[string]string{"selector": selector})
+		extra := map[string]string{"selector": selector}
+		if xr, ok := params.Arguments["x_ratio"].(float64); ok {
+			extra["x_ratio"] = fmt.Sprintf("%g", xr)
+		}
+		if yr, ok := params.Arguments["y_ratio"].(float64); ok {
+			extra["y_ratio"] = fmt.Sprintf("%g", yr)
+		}
+		resMsg, err := dispatchJobToBrowser("CLICK_ELEMENT", url, extra)
 		if err != nil {
 			return nil, err
 		}
