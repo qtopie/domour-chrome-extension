@@ -1,6 +1,6 @@
 import { appendLog } from './logger';
 import { setSensitiveActionBadge } from './proxyIcon';
-import { applyProxyConfig, DEFAULT_PROFILES } from './proxy';
+import { applyProxyConfig, DEFAULT_PROFILES, reapplyActiveProxyConfig } from './proxy';
 import { resolveSiteRule, hostFromUrl } from '../types/siteRules';
 import type { SiteRules } from '../types/siteRules';
 import { buildDnrRuleSpecs, normalizeDnrRuleSpecs, type RequestHeadersConfig } from '../types/requestHeaders';
@@ -217,6 +217,9 @@ export function executeAutomationJob(
               })
             )
             .catch((e: any) => appendLog("error", `Failed to sync DNR rules from MCP: ${e.message}`));
+        }
+        if ("site_rules" in storagePatch) {
+          reapplyActiveProxyConfig().catch(() => {});
         }
         appendLog("system", `MCP updated extension settings: ${updatedKeys.join(", ")}`);
         sendJobResponse(url, "success", JSON.stringify({

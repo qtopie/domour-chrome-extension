@@ -105,3 +105,20 @@
 - **When** The background (`proxy.ts`) and the UI (`ProxyManager/index.tsx`) need a bypass list
 - **Then** Both import the constant from the shared module — no duplicated literal lists — so loopback/LAN entries cannot drift between the applied config and what the UI displays
 
+---
+
+### Feature: Site Rules `bypassProxy` Enforcement (`SPEC-PROXY-MSG-009` ~ `010`)
+
+#### Scenario 9: [SPEC-PROXY-MSG-009] `site_rules` `bypassProxy` Applies to Both `fixed_servers` and `pac_script`
+- **Given** `site_rules` in `chrome.storage.local` has `perHost[host].bypassProxy === true` (e.g. `laicai.lan.domour.space`) or `global.bypassProxy === true`
+- **When** `applyProxyConfig(profile)` builds the Chrome proxy configuration
+- **Then**
+  - If `site_rules.global.bypassProxy === true` (for non-direct profiles), Chrome is set to `{ mode: "direct" }`.
+  - In `fixed_servers` mode, every normalized non-empty host with `perHost[host].bypassProxy === true` (and `*.<host>` if not already wildcarded) is merged into `rules.bypassList` alongside `DEFAULT_LAN_BYPASS` and `profile.bypassList`.
+  - In `pac_script` mode, every host with `perHost[host].bypassProxy === true` is injected into the PAC wrapper prologue so `FindProxyForURL` returns `"DIRECT"` for exact or subdomain matches before delegating to the original PAC.
+
+#### Scenario 10: [SPEC-PROXY-MSG-010] Updating `site_rules` Immediately Re-applies Active Proxy Config
+- **Given** A non-direct proxy profile (e.g. `fixed_servers` or `pac_script`) is currently active
+- **When** `site_rules` is updated or removed via `SET_SITE_RULE`, `REMOVE_SITE_RULE`, or MCP `extension_update_settings`
+- **Then** The background immediately re-applies the active proxy profile via `reapplyActiveProxyConfig()` so `bypassProxy` changes take effect in Chrome without requiring a manual profile switch.
+

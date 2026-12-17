@@ -1,6 +1,12 @@
 import type { ProxyProfile } from './types';
+import type { SiteRules } from '../types/siteRules';
 import { appendLog } from './logger';
-import { DEFAULT_LAN_BYPASS } from '../types/proxy';
+import {
+  DEFAULT_LAN_BYPASS,
+  buildFixedServersBypassList,
+  collectSiteRuleBypassHosts,
+  wrapPacWithBypass,
+} from '../types/proxy';
 import { hasPacContentChanged } from '../types/upstreamBest';
 import { getBridgeBaseUrl, getBridgePort } from '../utils/bridgePort';
 import { updateToolbarIconForProfile } from './proxyIcon';
@@ -9,38 +15,6 @@ export { DEFAULT_LAN_BYPASS };
 
 export const BRIDGE_PAC_URL = `${getBridgeBaseUrl("127.0.0.1")}/proxy.pac`;
 let lastAppliedPacText: string | null = null;
-
-// Chrome honors a proxy bypass list only for fixed_servers mode; in pac_script
-// mode the PAC script itself is fully authoritative and no bypassList is sent.
-// To guarantee localhost/LAN traffic never goes through an external proxy, wrap
-// every PAC script with a prologue that forces DIRECT for loopback/private
-// hosts before delegating to the original FindProxyForURL logic.
-const PAC_LAN_BYPASS_WRAPPER = `
-var __domourIsLocalHost = function(host) {
-  if (!host) return true;
-  host = String(host).toLowerCase().replace(/^\\[|\\]$/g, '');
-  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.lan') || host === 'home.arpa' || host.endsWith('.home.arpa')) return true;
-  if (host.indexOf(':') >= 0) {
-    if (host === '::1' || host === '::') return true;
-    if (host.indexOf('fe80:') === 0) return true;
-    if (host.indexOf('::ffff:') === 0) host = host.slice(7);
-    else return false;
-  }
-  if (/^(127|10)\\./.test(host)) return true;
-  if (/^192\\.168\\./.test(host)) return true;
-  if (/^172\\.(1[6-9]|2[0-9]|3[01])\\./.test(host)) return true;
-  return false;
-};
-var __domourOriginalFindProxyForURL = FindProxyForURL;
-FindProxyForURL = function(url, host) {
-  if (__domourIsLocalHost(host)) return 'DIRECT';
-  return __domourOriginalFindProxyForURL(url, host);
-};
-`;
-
-function wrapPacWithLocalBypass(pacScript: string): string {
-  return `${pacScript}\n${PAC_LAN_BYPASS_WRAPPER}`;
-}
 
 async function fetchPacText(url: string): Promise<string> {
   const controller = new AbortController();
@@ -54,10 +28,13 @@ async function fetchPacText(url: string): Promise<string> {
   }
 }
 
-async function buildPacScriptConfig(profile: ProxyProfile): Promise<chrome.proxy.PacScript> {
-  // Inline script: wrap it so localhost/LAN stays DIRECT.
+async function buildPacScriptConfig(
+  profile: ProxyProfile,
+  extraBypassHosts: string[] = []
+): Promise<chrome.proxy.PacScript> {
+  // Inline script: wrap it so localhost/LAN + site_rules bypassProxy stay DIRECT.
   if (profile.pacType === "script" && profile.pacScript) {
-    return { data: wrapPacWithLocalBypass(profile.pacScript), mandatory: false };
+    return { data: wrapPacWithBypass(profile.pacScript, extraBypassHosts), mandatory: false };
   }
 
   // URL-based PAC: fetch the script, wrap it and hand Chrome the resulting
@@ -67,13 +44,13 @@ async function buildPacScriptConfig(profile: ProxyProfile): Promise<chrome.proxy
   try {
     const pacText = await fetchPacText(pacUrl);
     lastAppliedPacText = pacText;
-    return { data: wrapPacWithLocalBypass(pacText), mandatory: false };
+    return { data: wrapPacWithBypass(pacText, extraBypassHosts), mandatory: false };
   } catch (err) {
     appendLog("warning", `Failed to fetch PAC from ${pacUrl} (${err instanceof Error ? err.message : err}); falling back to bridge PAC ${BRIDGE_PAC_URL}`);
     try {
       const fallback = await fetchPacText(BRIDGE_PAC_URL);
       lastAppliedPacText = fallback;
-      return { data: wrapPacWithLocalBypass(fallback), mandatory: false };
+      return { data: wrapPacWithBypass(fallback, extraBypassHosts), mandatory: false };
     } catch {
       return { url: BRIDGE_PAC_URL, mandatory: false };
     }
@@ -107,7 +84,18 @@ export const DEFAULT_PROFILES: ProxyProfile[] = [
   }
 ];
 
-export function applyProxyConfig(profile: ProxyProfile | null): Promise<void> {
+function loadStoredSiteRules(): Promise<SiteRules | null> {
+  if (typeof chrome === "undefined" || !chrome.storage?.local) {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    chrome.storage.local.get(["site_rules"], (res) => {
+      resolve((res.site_rules as SiteRules) || null);
+    });
+  });
+}
+
+export async function applyProxyConfig(profile: ProxyProfile | null): Promise<void> {
   const apply = (config: chrome.proxy.ProxyConfig): Promise<void> =>
     new Promise((resolve, reject) => {
       chrome.proxy.settings.set({ value: config, scope: "regular" }, () => {
@@ -129,10 +117,17 @@ export function applyProxyConfig(profile: ProxyProfile | null): Promise<void> {
     return Promise.resolve();
   }
 
-  if (profile && profile.mode === "pac_script") {
+  const siteRules = await loadStoredSiteRules();
+  const { globalBypass, hosts: siteBypassHosts } = collectSiteRuleBypassHosts(siteRules);
+
+  if (!profile || profile.mode === "direct" || profile.id === "direct" || globalBypass) {
+    return apply({ mode: "direct" });
+  }
+
+  if (profile.mode === "pac_script") {
     // PAC scripts are fetched/wrapped asynchronously so a stale or unreachable
     // PAC URL can never leave the browser with a broken proxy configuration.
-    return buildPacScriptConfig(profile)
+    return buildPacScriptConfig(profile, siteBypassHosts)
       .then((pacScript) => apply({ mode: "pac_script", pacScript }))
       .catch((err) => {
         appendLog("error", `Failed to build PAC script, falling back to direct: ${err}`);
@@ -142,24 +137,13 @@ export function applyProxyConfig(profile: ProxyProfile | null): Promise<void> {
 
   let config: chrome.proxy.ProxyConfig;
 
-  if (!profile || profile.mode === "direct" || profile.id === "direct") {
-    config = { mode: "direct" };
-  } else if (profile.mode === "system" || profile.id === "system") {
+  if (profile.mode === "system" || profile.id === "system") {
     config = { mode: "system" };
   } else if (profile.mode === "fixed_servers") {
     const scheme = (profile.scheme || "http") as chrome.proxy.Scheme;
     const host = profile.host || "127.0.0.1";
     const port = Number(profile.port) || 8080;
-
-    // "<-loopback>"/"<local>" are dangerous in Chrome: they invert the whole
-    // bypass list (loopback AND LAN end up proxied). Filter them out even if a
-    // stored profile still carries them so they can never break proxying.
-    const customBypass = Array.isArray(profile.bypassList)
-      ? profile.bypassList
-          .map((s) => s.trim())
-          .filter((s) => s.length > 0 && s !== "<-loopback>" && s !== "<local>")
-      : [];
-    const combinedBypass = Array.from(new Set([...DEFAULT_LAN_BYPASS, ...customBypass]));
+    const combinedBypass = buildFixedServersBypassList(profile.bypassList, siteRules);
 
     config = {
       mode: "fixed_servers",
@@ -173,6 +157,26 @@ export function applyProxyConfig(profile: ProxyProfile | null): Promise<void> {
   }
 
   return apply(config);
+}
+
+/**
+ * Re-applies the currently active proxy profile (used when site_rules change).
+ */
+export function reapplyActiveProxyConfig(): Promise<void> {
+  if (typeof chrome === "undefined" || !chrome.storage?.local) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    chrome.storage.local.get(["proxy_profiles", "active_proxy_id"], (res) => {
+      const profiles: ProxyProfile[] = (res.proxy_profiles as ProxyProfile[]) || DEFAULT_PROFILES;
+      const activeId = (res.active_proxy_id as string) || "direct";
+      const activeProfile =
+        profiles.find((p) => p.id === activeId) ||
+        DEFAULT_PROFILES.find((p) => p.id === activeId) ||
+        null;
+      applyProxyConfig(activeProfile).then(resolve).catch(() => resolve());
+    });
+  });
 }
 
 export async function refreshActiveBridgePacIfChanged(): Promise<boolean> {
@@ -199,8 +203,13 @@ export async function refreshActiveBridgePacIfChanged(): Promise<boolean> {
           return;
         }
         lastAppliedPacText = nextPacText;
+        const siteRules = await loadStoredSiteRules();
+        const { globalBypass, hosts: siteBypassHosts } = collectSiteRuleBypassHosts(siteRules);
+        const nextConfig: chrome.proxy.ProxyConfig = globalBypass
+          ? { mode: "direct" }
+          : { mode: "pac_script", pacScript: { data: wrapPacWithBypass(nextPacText, siteBypassHosts), mandatory: false } };
         chrome.proxy.settings.set(
-          { value: { mode: "pac_script", pacScript: { data: wrapPacWithLocalBypass(nextPacText), mandatory: false } }, scope: "regular" },
+          { value: nextConfig, scope: "regular" },
           () => {
             if (chrome.runtime.lastError) {
               resolve(false);

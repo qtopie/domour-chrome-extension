@@ -1,7 +1,7 @@
 import { appendLog, notifyPanelStatus } from './logger';
 import type { BridgeDisconnectReason } from './logger';
 import { executeAutomationJob } from './automation';
-import { initProxyState, applyProxyConfig, DEFAULT_PROFILES, BRIDGE_PAC_URL, refreshActiveBridgePacIfChanged } from './proxy';
+import { initProxyState, applyProxyConfig, DEFAULT_PROFILES, BRIDGE_PAC_URL, refreshActiveBridgePacIfChanged, reapplyActiveProxyConfig } from './proxy';
 import { DEFAULT_LAN_BYPASS } from '../types/proxy';
 import {
   createEmptySiteRules,
@@ -514,6 +514,7 @@ function handleRuntimeMessage(message: any, sendResponse: (response: any) => voi
       const updated = setSiteRule(rules, host, patch);
       chrome.storage.local.set({ site_rules: updated }, () => {
         broadcastSiteRules(updated);
+        reapplyActiveProxyConfig().catch(() => {});
         appendLog("info", `Site rule updated for ${host}: ${JSON.stringify(patch)}`);
         sendResponse({ success: true, rules: updated });
       });
@@ -531,6 +532,7 @@ function handleRuntimeMessage(message: any, sendResponse: (response: any) => voi
       const updated = removeSiteRule(rules, host);
       chrome.storage.local.set({ site_rules: updated }, () => {
         broadcastSiteRules(updated);
+        reapplyActiveProxyConfig().catch(() => {});
         appendLog("info", `Site rule removed for ${host}`);
         sendResponse({ success: true, rules: updated });
       });
