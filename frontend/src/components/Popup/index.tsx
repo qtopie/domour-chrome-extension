@@ -5,6 +5,7 @@ import { matchPerHost } from "../../types/requestHeaders";
 import type { HeaderKV } from "../../types/requestHeaders";
 import { useI18n } from "../../i18n/I18nProvider";
 import { resolveProfileColor } from "../../types/proxyIcon";
+import BrandLogo from "../BrandLogo";
 
 declare const chrome: any;
 
@@ -203,9 +204,11 @@ export default function PopupApp() {
   return (
     <div className="popup-container">
       <header className="popup-header">
-        <span className="popup-title">Domour</span>
-        <span className={`status-dot ${isConnected ? "active" : "offline"}`} />
-        <span className="popup-status">{isConnected ? "ACTIVE" : "OFFLINE"}</span>
+        <BrandLogo size={22} />
+        <div className="popup-status-pill" aria-live="polite">
+          <span className={`status-dot ${isConnected ? "active" : "offline"}`} />
+          <span className="popup-status">{isConnected ? t("common.active") : t("common.offline")}</span>
+        </div>
       </header>
 
       <section className="popup-section">
@@ -280,10 +283,11 @@ export default function PopupApp() {
               </div>
             ))}
             <div className="hdr-actions">
-              <button className="add-kv-btn" onClick={addKvRow}>
+              <button type="button" className="add-kv-btn" onClick={addKvRow}>
                 {t("popup.add")}
               </button>
               <button
+                type="button"
                 className={`popup-options-btn ${hdrDirty ? "popup-btn-primary" : ""}`}
                 onClick={saveHostHeaders}
               >
@@ -299,12 +303,14 @@ export default function PopupApp() {
       <footer className="popup-footer">
         <div className="popup-footer-btns">
           <button
+            type="button"
             onClick={() => openSidePanel()}
-            className="popup-options-btn"
+            className="popup-options-btn popup-btn-primary"
           >
             {t("popup.openPanel")}
           </button>
           <button
+            type="button"
             onClick={() => chrome.runtime?.openOptionsPage?.()}
             className="popup-options-btn"
           >

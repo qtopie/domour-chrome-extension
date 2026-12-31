@@ -9,6 +9,7 @@ import PrivacyManager from "../PrivacyManager";
 import TrafficAnalysisManager from "../TrafficAnalysisManager";
 import { OPTIONS_TABS } from "./tabs";
 import { useI18n } from "../../i18n/I18nProvider";
+import BrandLogo from "../BrandLogo";
 
 declare const chrome: any;
 
@@ -93,26 +94,11 @@ export default function OptionsPage() {
 
   return (
     <div className="options-container">
-      <header className="header">
+      <header className="header options-header">
         <div className="logo-container">
-          <svg className="app-logo-icon" viewBox="0 0 128 128" fill="none" width="24" height="24">
-            <circle cx="64" cy="64" r="58" fill="#0f0c1b" stroke="url(#logo-grad)" strokeWidth="4"/>
-            <circle cx="64" cy="64" r="30" fill="none" stroke="url(#logo-grad)" strokeWidth="5"/>
-            <circle cx="64" cy="64" r="14" fill="url(#core-grad)"/>
-            <defs>
-              <linearGradient id="logo-grad" x1="0%" y1="0%" x2="100%" y2="100%">
-                <stop offset="0%" stopColor="#00f2fe"/>
-                <stop offset="100%" stopColor="#a855f7"/>
-              </linearGradient>
-              <linearGradient id="core-grad" x1="0%" y1="100%" x2="100%" y2="0%">
-                <stop offset="0%" stopColor="#3b82f6"/>
-                <stop offset="100%" stopColor="#8b5cf6"/>
-              </linearGradient>
-            </defs>
-          </svg>
-          <span className="logo-text">Domour Copilot Extension</span>
+          <BrandLogo size={28} badge="Extension" />
         </div>
-        <div className="status-badge">
+        <div className="status-badge" aria-live="polite">
           <span className={`status-dot ${isConnected ? "active" : "offline"}`} />
           <span className="status-text">{isConnected ? t("common.active") : t("common.offline")}</span>
         </div>

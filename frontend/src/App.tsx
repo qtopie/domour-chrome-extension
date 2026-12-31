@@ -7,6 +7,7 @@ import ChatPanel from "./components/ChatPanel";
 import LogsPanel from "./components/LogsPanel";
 import type { LogEntry } from "./components/LogsPanel";
 import { useI18n } from "./i18n/I18nProvider";
+import BrandLogo from "./components/BrandLogo";
 
 declare const chrome: any;
 
@@ -132,42 +133,28 @@ export default function App() {
       {/* Header Panel */}
       <header className="header">
         <div className="logo-container">
-          <svg className="app-logo-icon" viewBox="0 0 128 128" fill="none" width="28" height="28">
-            <circle cx="64" cy="64" r="58" fill="#0f0c1b" stroke="url(#logo-grad)" strokeWidth="4"/>
-            <ellipse cx="64" cy="64" rx="46" ry="18" fill="none" stroke="#00f2fe" strokeWidth="3" strokeDasharray="6 4" opacity="0.7" transform="rotate(-30 64 64)"/>
-            <ellipse cx="64" cy="64" rx="46" ry="18" fill="none" stroke="#a855f7" strokeWidth="3" opacity="0.8" transform="rotate(30 64 64)"/>
-            <circle cx="64" cy="64" r="30" fill="none" stroke="url(#logo-grad)" strokeWidth="5"/>
-            <circle cx="64" cy="64" r="14" fill="url(#core-grad)"/>
-            <circle cx="26" cy="44" r="4" fill="#00f2fe"/>
-            <circle cx="102" cy="84" r="4" fill="#a855f7"/>
-            <defs>
-              <linearGradient id="logo-grad" x1="0%" y1="0%" x2="100%" y2="100%">
-                <stop offset="0%" stopColor="#00f2fe"/>
-                <stop offset="100%" stopColor="#a855f7"/>
-              </linearGradient>
-              <linearGradient id="core-grad" x1="0%" y1="100%" x2="100%" y2="0%">
-                <stop offset="0%" stopColor="#3b82f6"/>
-                <stop offset="100%" stopColor="#8b5cf6"/>
-              </linearGradient>
-            </defs>
-          </svg>
+          <BrandLogo size={26} />
         </div>
-        <div className="status-badge">
-          <span className={`status-dot ${isConnected ? "active" : "offline"}`} />
-          <span className="status-text">
-            {isConnected ? t("common.active") : t("common.offline")}
-          </span>
+        <div className="header-actions">
+          <div className="status-badge" aria-live="polite">
+            <span className={`status-dot ${isConnected ? "active" : "offline"}`} />
+            <span className="status-text">
+              {isConnected ? t("common.active") : t("common.offline")}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => chrome.runtime?.openOptionsPage?.()}
+            className="options-shortcut-btn"
+            title={t("common.openSettings")}
+            aria-label={t("common.openSettings")}
+          >
+            <svg className="svg-icon" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
+            </svg>
+          </button>
         </div>
-        <button
-          onClick={() => chrome.runtime?.openOptionsPage?.()}
-          className="options-shortcut-btn"
-          title={t("common.openSettings")}
-        >
-          <svg className="svg-icon" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
-          </svg>
-        </button>
       </header>
 
       {/* NMH Install Guide Banner — only shown when host is not registered */}
