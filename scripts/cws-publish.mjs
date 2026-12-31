@@ -103,6 +103,27 @@ async function getAccessToken() {
   return data.access_token;
 }
 
+function isIdempotentCwsError(payload) {
+  const text = JSON.stringify(payload || {}).toLowerCase();
+  return (
+    text.includes("item_pending_review") ||
+    text.includes("pending review") ||
+    text.includes("cannot upload when item is in review") ||
+    text.includes("version number must be larger") ||
+    text.includes("must be greater than") ||
+    text.includes("already exists") ||
+    text.includes("already published")
+  );
+}
+
+function logNotice(msg) {
+  if (process.env.GITHUB_ACTIONS === "true") {
+    console.log(`::warning::${msg}`);
+  } else {
+    console.log(`[CWS] Notice: ${msg}`);
+  }
+}
+
 async function uploadPackage(accessToken) {
   const zipBytes = fs.readFileSync(zipPath);
   const url = `https://www.googleapis.com/upload/chromewebstore/v1.1/items/${CWS_EXTENSION_ID}`;
@@ -117,6 +138,10 @@ async function uploadPackage(accessToken) {
   });
   const data = await res.json();
   if (!res.ok || data.uploadState === "FAILURE") {
+    if (isIdempotentCwsError(data)) {
+      logNotice(`Skipping CWS upload (already uploaded or pending review): ${JSON.stringify(data)}`);
+      return { skipped: true, data };
+    }
     throw new Error(`Upload failed: ${JSON.stringify(data)}`);
   }
   return data;
@@ -134,6 +159,10 @@ async function publishPackage(accessToken) {
   });
   const data = await res.json();
   if (!res.ok || (Array.isArray(data.status) && !data.status.includes("OK"))) {
+    if (isIdempotentCwsError(data)) {
+      logNotice(`Skipping CWS publish (already published or pending review): ${JSON.stringify(data)}`);
+      return { skipped: true, data };
+    }
     throw new Error(`Publish failed: ${JSON.stringify(data)}`);
   }
   return data;
@@ -145,6 +174,9 @@ async function publishPackage(accessToken) {
 
   console.log(`[CWS] Uploading ${zipPath}...`);
   const uploadRes = await uploadPackage(token);
+  if (uploadRes.skipped) {
+    return;
+  }
   console.log(`[CWS] Upload result:`, JSON.stringify(uploadRes));
 
   if (uploadOnly) {
@@ -154,6 +186,9 @@ async function publishPackage(accessToken) {
 
   console.log(`[CWS] Submitting for review (target=${publishTarget})...`);
   const publishRes = await publishPackage(token);
+  if (publishRes.skipped) {
+    return;
+  }
   console.log(`[CWS] Publish result:`, JSON.stringify(publishRes));
 })().catch((err) => {
   console.error(`[CWS] Error:`, err.message || err);
